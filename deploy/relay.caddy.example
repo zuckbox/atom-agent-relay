@@ -1,0 +1,27 @@
+# Relay 공개 입구(Caddy 사이트 블록) — deploy/docker-compose.yml의 edge가 이 파일을 Caddyfile로 직접 마운트한다.
+#   RELAY_HOST(.env, 필수) = 공개 호스트 이름. DNS A 레코드가 이 서버를 가리켜야 인증서가 발급된다.
+#   이미 Caddy가 있으면 아래 사이트 블록만 가져다 쓰고, 설정을 고친 뒤 `caddy validate` → `caddy reload`.
+#
+# 이 호스트는 /relay/v1/*·/relay/view* 만 relay 컨테이너로 전달하고(API와 읽기 전용 보기 화면) 그 밖은 모두 404. TLS는 Caddy(Let's Encrypt 자동).
+# 분당 제한·본문 상한·토큰 검사는 Relay 서버가 한다(여기서 바꾸지 않음). Caddy는 본문을 서버 상한(256KiB)보다 조금 넉넉히만 막는다.
+# 장기 폴링(GET /relay/v1/wait, 최대 50초)을 끊지 않도록 전달 시간 제한을 따로 두지 않는다(Caddy 기본 = 응답 제한 없음).
+{$RELAY_HOST:relay.invalid} {
+	@relay path /relay/v1/* /relay/view /relay/view/*
+	handle @relay {
+		request_body {
+			max_size 320KB
+		}
+		reverse_proxy relay:8791
+	}
+	handle {
+		respond 404
+	}
+	header {
+		Strict-Transport-Security "max-age=31536000"
+		X-Content-Type-Options nosniff
+		Referrer-Policy no-referrer
+		Cache-Control no-store
+		-Server
+	}
+	# 접근 기록은 켜지 않는다(다른 사이트와 같음). 켜더라도 Caddy는 Authorization 헤더를 기본으로 가린다(log_credentials 꺼짐).
+}

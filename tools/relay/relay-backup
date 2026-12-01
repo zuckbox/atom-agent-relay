@@ -1,0 +1,154 @@
+#!/usr/bin/env bash
+# relay-backup — Relay 서버 원본(relay.db)을 GitHub 백업 브랜치에 덧붙인다(설계(docs/concepts.md), AB3a-3).
+#
+#   relay-backup --db relay.db --repo <URL|경로> [--branch relay] [--work 폴더] [--bin atom-relay] [--every 60] [--retries 3] [--sig-key 키 파일] [--view 스냅숏 파일]
+#
+# 한 회차 = 받기(강제 push 감지) → `atom-relay backup export`(새 줄만, id로 중복 제거) + `export-forum`(토론방·주제 forum/·topic/) → 추가 전용 자체 점검 → 커밋
+#          → 강제 아닌 push(거절되면 받아서 처음부터, --retries번) → `atom-relay backup mark ok <upto>` | `mark fail <사유>`.
+# 결과는 relay.db `backup_run`에 남고 관리자 화면이 "백업 지연·실패"로 본다. 실패해도 줄은 DB에 있다(다음 회차 재시도).
+# --every 없으면 한 회차(종료 0 성공 · 3 실패), 있으면 그 간격으로 계속(수집 작업처럼 — 배포는 AB5).
+# atom-relay 실행 파일은 프로세스를 띄우지 않는다(git은 이 스크립트만) — tests/isolation.rs.
+# 쓰기 키(백업 저장소 하나만 — 17절 R2)는 git 자격 증명 도우미로 둔다. 이 스크립트는 주소의 자격 증명을 찍지 않는다.
+# --view: 매 회차 앞에 관리자 화면(admin-view)용 읽기 전용 스냅숏을 이 파일에 원자 교체로 쓴다(`atom-relay snapshot` — 화면이 읽는 표만, 토큰 표 제외,
+#         RX-2j 안 A). 실패해도 백업 회차에는 영향이 없다(스냅숏은 다음 회차에 다시).
+# --sig-key: 서버 줄 서명(곁 파일 sig/ — RELAY-BK-SIG). 공유 브랜치면 켠다(restore --sig-key가 위조 서버 줄을 거른다).
+set -uo pipefail
+export LC_ALL=C
+
+die() { printf 'relay-backup: %s\n' "$2" >&2; exit "$1"; }
+safe_url() { printf '%s' "$1" | sed -E 's#//[^/@]*@#//#'; }
+
+DB="" REPO="" BRANCH=relay WORK="" BIN="${RELAY_BIN:-atom-relay}" EVERY="" RETRIES=3 SIGKEY="" VIEW=""
+while [ $# -gt 0 ]; do
+  case $1 in
+    --db|--repo|--branch|--work|--bin|--every|--retries|--sig-key|--view)
+      [ $# -ge 2 ] && [ -n "$2" ] || die 2 "$1에 값이 없다"
+      case $1 in --db) DB=$2;; --repo) REPO=$2;; --branch) BRANCH=$2;; --work) WORK=$2;; --bin) BIN=$2;; --every) EVERY=$2;; --retries) RETRIES=$2;; --sig-key) SIGKEY=$2;; --view) VIEW=$2;; esac
+      shift 2;;
+    -h|--help) sed -n '2,14p' "$0"; exit 0;;
+    *) die 2 "모르는 옵션(값은 찍지 않음)";;
+  esac
+done
+[ -n "$DB" ] && [ -f "$DB" ] || die 2 "--db <relay.db>가 없다"
+[ -n "$REPO" ] || die 2 "--repo <백업 저장소 URL|경로>"
+[[ $BRANCH =~ ^[A-Za-z0-9._/-]{1,64}$ ]] && [[ $BRANCH != *..* ]] || die 2 "--branch 형식"
+[[ $RETRIES =~ ^[1-9][0-9]?$ ]] || die 2 "--retries는 1~99"
+if [ -n "$EVERY" ]; then [[ $EVERY =~ ^[1-9][0-9]{0,4}$ ]] && [ "$EVERY" -ge 10 ] || die 2 "--every는 10초 이상"; fi
+[ -n "$WORK" ] || WORK="$(dirname "$DB")/relay-backup-work"
+case $WORK in *[[:space:]]*) die 2 "--work 경로에 공백";; esac
+# relay.db가 작업 사본 안에 있으면 clean -fdx가 지운다 — 거부
+DB_ABS=$(cd "$(dirname "$DB")" && pwd -P)/$(basename "$DB")
+mkdir -p "$WORK" 2>/dev/null || die 2 "--work를 만들 수 없다"
+WORK_ABS=$(cd "$WORK" && pwd -P)
+case $DB_ABS/ in "$WORK_ABS"/*) die 2 "relay.db가 --work 안에 있다(작업 사본 정리가 지운다)";; esac
+SIGARG=()
+if [ -n "$SIGKEY" ]; then
+  [ -f "$SIGKEY" ] || die 2 "--sig-key 파일이 없다"
+  KEY_ABS=$(cd "$(dirname "$SIGKEY")" && pwd -P)/$(basename "$SIGKEY")
+  case $KEY_ABS in "$WORK_ABS"/*) die 2 "--sig-key가 --work 안에 있다(커밋에 섞이거나 정리가 지운다)";; esac
+  SIGARG=(--sig-key "$KEY_ABS")
+fi
+
+if [ -n "$VIEW" ]; then
+  mkdir -p "$(dirname "$VIEW")" 2>/dev/null || die 2 "--view 폴더를 만들 수 없다"
+  VIEW_ABS=$(cd "$(dirname "$VIEW")" && pwd -P)/$(basename "$VIEW")
+  [ "$VIEW_ABS" != "$DB_ABS" ] || die 2 "--view가 --db와 같다"
+  case $VIEW_ABS/ in "$WORK_ABS"/*) die 2 "--view가 --work 안에 있다(작업 사본 정리가 지운다)";; esac
+fi
+
+G() { git -C "$WORK" -c user.name=relay-backup -c user.email=relay-backup@invalid -c commit.gpgsign=false "$@"; }
+
+mark() { # ok <upto> | fail <사유>
+  "$BIN" backup mark "$1" "$2" --db "$DB" >/dev/null 2>&1 || printf 'relay-backup: 결과를 relay.db에 적지 못했다\n' >&2
+}
+
+# 한 번 시도: 0 성공 · 1 push 거절(다시) · 2 실패(사유 FAIL)
+attempt() {
+  local new old="" out upto lines dels range tam
+  if ! G fetch -q --no-tags origin "+refs/heads/$BRANCH:refs/remotes/origin/$BRANCH" 2>/dev/null; then FAIL=fetch; return 2; fi
+  new=$(G rev-parse "refs/remotes/origin/$BRANCH" 2>/dev/null) || { FAIL=fetch; return 2; }
+  if [ -f "$WORK/.git/relay-backup-last" ]; then
+    old=$(cat "$WORK/.git/relay-backup-last")
+    if [ "$old" != "$new" ] && ! G merge-base --is-ancestor "$old" "$new" 2>/dev/null; then
+      FAIL=rewritten; return 2   # 강제 push 의심 — 쓰지 않는다(사람이 확인)
+    fi
+    range="$old..$new"
+  else
+    range=$new   # 기준점이 없으면(처음·사본을 지움) 역사 전체를 본다
+  fi
+  # 원격의 새 커밋이 지난 줄을 지우거나 고쳤는가(일반 커밋으로 줄을 지워도 백업에서 조용히 사라지지 않게 — 검토 M2).
+  # 추가 전용 = 기존 파일은 끝에 덧붙이기만: numstat의 지운 줄 수가 0이어야 한다(msgs·att 안팎 모두 — 고정 파일도 고치지 않음)
+  if [ "${old:-}" != "$new" ]; then
+    # 병합 커밋은 받지 않는다(git 모드·백업은 병합을 만들지 않는다 — 병합 안에서 지운 줄은 log에 안 보임, 재검토 M2)
+    if [ -n "$(G rev-list --merges -n 1 "$range" -- 2>/dev/null)" ]; then FAIL=tampered; return 2; fi
+    if [ -n "$old" ]; then
+      # 기준점이 있으면 트리 대 트리(병합·중간 커밋과 무관하게 지금과 그때를 직접 비교)
+      tam=$(G diff --numstat --no-renames "$old" "$new" -- 2>/dev/null | awk '$2 != 0 || $1 == "-" { n++ } END { print n + 0 }') || tam=x
+    else
+      tam=$(G log --format= --numstat --no-renames "$range" -- 2>/dev/null | awk 'NF >= 3 && $2 != 0 && $2 != "-" { n++ } $1 == "-" { n++ } END { print n + 0 }') || tam=x
+    fi
+    if [ "$tam" != 0 ]; then FAIL=tampered; return 2; fi
+  fi
+  G checkout -q -f --detach "$new" 2>/dev/null && G clean -qfdx 2>/dev/null || { FAIL=checkout; return 2; }
+  if ! out=$("$BIN" backup export --db "$DB" --dir "$WORK" ${SIGARG[@]+"${SIGARG[@]}"} 2>&1); then
+    case $out in *"(conflict)"*) FAIL=conflict;; *) FAIL=export;; esac
+    return 2
+  fi
+  # 토론방·주제(AB3b)도 같은 사본에 — forum/·topic/(추가 전용 표라 다시 써도 앞 내용의 연장, AB5 검토 M1)
+  if ! "$BIN" export-forum --db "$DB" --out "$WORK" >/dev/null 2>&1; then FAIL=forum; return 2; fi
+  upto=$(printf '%s' "$out" | sed -n 's/^upto \([0-9][0-9]*\) lines \([0-9][0-9]*\) .*/\1/p')
+  lines=$(printf '%s' "$out" | sed -n 's/^upto [0-9]* lines \([0-9][0-9]*\) .*/\1/p')
+  [ -n "$upto" ] || { FAIL=export; return 2; }
+  if [ -n "$(G status --porcelain)" ]; then
+    local d dirs=()
+    for d in msgs att sig forum topic; do [ -d "$WORK/$d" ] && dirs+=("$d"); done
+    G add -A -- "${dirs[@]}" 2>/dev/null || { FAIL=commit; return 2; }
+    # 추가 전용 자체 점검: 지운 줄이 하나라도 있거나 msgs·att·sig·forum·topic 밖이 바뀌었으면 멈춘다
+    dels=$(G diff --cached --numstat | awk '$2 != 0 || ($3 !~ /^msgs\// && $3 !~ /^att\// && $3 !~ /^sig\// && $3 !~ /^forum\// && $3 !~ /^topic\//) { n++ } END { print n + 0 }')
+    if [ "$dels" != 0 ] || [ -n "$(G status --porcelain | grep -v '^A  \|^M  ' || true)" ]; then FAIL=append_only; return 2; fi
+    G commit -q -m "relay 백업 upto $upto ($lines줄)" || { FAIL=commit; return 2; }
+    if ! G push -q origin "HEAD:refs/heads/$BRANCH" 2>/dev/null; then FAIL=push; return 1; fi
+    new=$(G rev-parse HEAD)
+  fi
+  printf '%s\n' "$new" > "$WORK/.git/relay-backup-last"
+  UPTO=$upto LINES=$lines
+  return 0
+}
+
+round() {
+  local i=0 rc
+  # 표지가 생기기 전 이 스크립트가 만든 사본(기준점 relay-backup-last가 있음)은 표지를 달아 이어받는다(3차 검토 L)
+  if [ -d "$WORK/.git" ] && [ ! -f "$WORK/.git/relay-backup-work" ] && [ -f "$WORK/.git/relay-backup-last" ]; then
+    : > "$WORK/.git/relay-backup-work"
+  fi
+  if [ -d "$WORK/.git" ] && [ ! -f "$WORK/.git/relay-backup-work" ]; then
+    # 다른 git 사본(예: 작업 중인 저장소)을 잘못 주면 origin·파일을 건드리지 않는다(재검토 L-3)
+    mark fail work; echo "backup fail work"; return 3
+  fi
+  if [ ! -d "$WORK/.git" ]; then
+    # 비어 있지 않은 git 아닌 폴더는 쓰지 않는다(checkout -f·clean -fdx가 지우므로 — 검토 L)
+    if [ -e "$WORK" ] && [ -n "$(ls -A "$WORK" 2>/dev/null)" ]; then mark fail work; echo "backup fail work"; return 3; fi
+    mkdir -p "$WORK" && git init -q "$WORK" && : > "$WORK/.git/relay-backup-work" && G remote add origin "$REPO" || { mark fail init; echo "backup fail init"; return 3; }
+  elif [ "$(G remote get-url origin)" != "$REPO" ]; then G remote set-url origin "$REPO"; fi
+  while :; do
+    FAIL="" rc=0; attempt || rc=$?
+    case $rc in
+      0) mark ok "$UPTO"; echo "backup ok upto $UPTO lines $LINES"; return 0;;
+      1) i=$((i + 1)); if [ "$i" -ge "$RETRIES" ]; then break; fi; sleep $(( i + RANDOM % 2 ));;
+      *) break;;
+    esac
+  done
+  mark fail "$FAIL"
+  echo "backup fail $FAIL"
+  printf 'relay-backup: 실패(%s) — 줄은 relay.db에 있고 다음 회차에 다시: %s\n' "$FAIL" "$(safe_url "$REPO")" >&2
+  return 3
+}
+
+# 관리자 화면용 스냅숏(--view). 실패는 사유 없이 알리기만(원본 경로·내용 안 찍음) — 백업 회차와 무관.
+snap() {
+  [ -n "$VIEW" ] || return 0
+  if "$BIN" snapshot --db "$DB" --out "$VIEW" >/dev/null 2>&1; then echo "view ok"; else echo "view fail"; printf 'relay-backup: 스냅숏 실패 — 다음 회차에 다시\n' >&2; fi
+}
+
+if [ -z "$EVERY" ]; then snap; round; exit $?; fi
+while :; do snap; round || true; sleep "$EVERY"; done

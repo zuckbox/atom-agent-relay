@@ -1,0 +1,11 @@
+target/
+.env
+.env.*
+!.env.example
+secrets*/
+tokens/
+*.key
+*.pem
+*.db
+*.db-wal
+*.db-shm

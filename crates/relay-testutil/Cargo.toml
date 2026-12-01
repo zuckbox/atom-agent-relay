@@ -1,0 +1,11 @@
+[package]
+name = "relay-testutil"
+description = "ProjX 시험 도우미: 끝나면 스스로 지우는 임시 폴더(RELAY_KEEP_TMP=1이면 남김)"
+edition.workspace = true
+version.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]

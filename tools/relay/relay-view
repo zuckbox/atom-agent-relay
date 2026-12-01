@@ -1,0 +1,157 @@
+#!/usr/bin/env bash
+# relay view — 읽기 전용 소통 보기(RELAY-VIEW). git 모드: 로컬 relay 작업 사본을 읽어 정적 페이지 + data.js를 만든다.
+#   relay view --html <폴더> [--days N]        폴더에 index.html·app.js·app.css·data.js 생성(브라우저로 index.html을 연다)
+#   relay view --serve [포트] [--days N]       만들어 127.0.0.1(본인 컴퓨터 안)에서만 연다(포트 기본 무작위, 주소에 무작위 경로 토큰, python3 필요)
+# 쓰기 없음(받기만 — 작업 사본 갱신 외에 아무것도 보내지 않는다). 토큰 없음. 첨부는 보기 전에 한 번 더 가린다(att_scan).
+# 서버 모드의 같은 페이지는 서버 /relay/view. 페이지 파일 원본은 tools/relay/view/(서버가 include_str로 같은 파일을 서빙).
+set -euo pipefail
+export LC_ALL=C
+VIEW_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+# shellcheck source=relay
+source "$VIEW_DIR/relay"        # 정의만(명령은 직접 실행할 때만 돈다)
+NOW=$(now_ms)
+
+out="" serve="" port=8765 days=30
+while [ $# -gt 0 ]; do
+  case $1 in
+    --html) out=$(optval "$1" "${2-}"); shift 2;;
+    --serve) serve=1; shift
+      if [ $# -gt 0 ] && [[ $1 =~ ^[0-9]+$ ]]; then port=$1; shift; fi;;
+    --days) days=$(optval "$1" "${2-}"); shift 2;;
+    -h|--help) sed -n '2,6p' "$0"; exit 0;;
+    *) unknown_opt "$1";;
+  esac
+done
+[[ $days =~ ^[1-9][0-9]{0,3}$ ]] || die 2 "--days는 1~9999"
+[ -n "$out" ] || [ -n "$serve" ] || die 2 "사용법: relay view --html <폴더> | --serve [포트]  (--days N)"
+[ -z "$out" ] || [ -z "$serve" ] || die 2 "--html과 --serve는 하나만"
+if [ -n "$serve" ]; then
+  [ -n "$port" ] || port=$(( 20000 + $(od -An -N2 -tu2 /dev/urandom | tr -d ' ') % 40000 ))
+  [[ $port =~ ^[0-9]{4,5}$ ]] && [ "$port" -ge 1024 ] && [ "$port" -le 65535 ] || die 2 "포트는 1024~65535"
+  command -v python3 >/dev/null 2>&1 || die 2 "--serve는 python3가 필요하다 — --html <폴더>로 만들어 브라우저로 연다"
+  out=$(mktemp -d "${TMPDIR:-/tmp}/relay-view.XXXXXX")
+  SPID=""
+  cleanup_serve() { [ -z "$SPID" ] || kill "$SPID" 2>/dev/null || true; rm -rf "$out"; }
+  trap cleanup_serve EXIT
+  trap 'exit 130' INT TERM
+fi
+mkdir -p "$out"
+
+sync_read
+LOCK_HELD=1
+release_lock() { # 작업 사본 잠금을 놓는다(보기를 띄워 두는 동안 그 사본의 inbox·watch·send가 막히지 않게 — python 자식이 fd 9를 물려받지도 않는다)
+  exec 9>&-
+  [ "$LOCK_HELD" != 1 ] || { rmdir "$CACHE/.git/relay.lockdir" 2>/dev/null || true; LOCK_HELD=0; }
+}
+if [ -n "$serve" ]; then trap '[ "$LOCK_HELD" != 1 ] || rmdir "$CACHE/.git/relay.lockdir" 2>/dev/null || true; cleanup_serve' EXIT; fi
+cutoff=$(kst_date $(( NOW - days * 86400000 )))
+
+# 읽을 파일 목록: 메시지(최근 N일)·감시 기록·토론방/주제 파일
+list=$(
+  for d in "$CACHE"/msgs/*/; do
+    [ -d "$d" ] || continue; n=${d%/}; n=${n##*/}
+    [[ $n > $cutoff || $n == "$cutoff" ]] || continue
+    for f in "$d"[A-SU-Z].jsonl; do [ -f "$f" ] && printf 'L\t%s\n' "$f"; done
+  done
+  for d in "$CACHE"/hb/*/; do
+    [ -d "$d" ] || continue; n=${d%/}; n=${n##*/}
+    [[ $n > $cutoff || $n == "$cutoff" ]] || continue
+    for f in "$d"[A-SU-Z].jsonl; do [ -f "$f" ] && printf 'H\t%s\n' "$f"; done
+  done
+  for f in "$CACHE"/forum/D-*/meta.json "$CACHE"/forum/D-*/posts.jsonl "$CACHE"/forum/D-*/dec.md "$CACHE"/forum/D-*/sum-*.md \
+           "$CACHE"/topic/T-*/meta.json "$CACHE"/topic/T-*/summary-*.md; do
+    [ -f "$f" ] && printf 'F\t%s\t%s\n' "$f" "${f#"$CACHE"/}"
+  done
+  true
+)
+
+# 두 번째 겹 가림(첫 겹 = 쓰기 때 가림): 메시지 줄은 비밀 모양이면 [가림] 한 줄로 바꾸고, 토론방·주제 파일은 att_scan으로 줄마다 가린다.
+mk="$out/.m"; mkdir -p "$mk"; i=0; masked_lines=0
+list=$(
+  while IFS=$'\t' read -r kind f rest; do
+    [ -n "$kind" ] || continue
+    i=$((i + 1))
+    case $kind in
+      L) : > "$mk/$i"
+         while IFS= read -r l || [ -n "$l" ]; do
+           if secret_reason "$l" >/dev/null; then
+             # 가린 줄도 남긴다(답 줄이 사라져 요청이 미답으로 보이지 않게 id·ts·re·k만 — 모두 엄격한 꼴일 때만 옮기고 아니면 대체값)
+             sid=$(printf '%s' "$l" | sed -n 's/^{"id":"\([^"]*\)".*/\1/p'); sts=$(printf '%s' "$l" | sed -n 's/^{"id":"[^"]*","ts":\([0-9]\{1,16\}\)[,}].*/\1/p')
+             sre=$(printf '%s' "$l" | sed -n 's/.*,"re":"\([^"]*\)".*/\1/p'); sk=$(printf '%s' "$l" | sed -n 's/.*,"k":"\([a-z]\{2,8\}\)".*/\1/p')
+             masked_lines=$((masked_lines + 1))
+             [[ $sid =~ ^[A-Z]-[a-z][a-z0-9-]{0,31}-[0-9]{8}-[0-9]{4,}(-g)?$ ]] || sid="masked-$i-$masked_lines"
+             [[ $sts =~ ^[0-9]{10,16}$ ]] || sts=$NOW
+             [[ $sre =~ ^[A-Z]-[a-z][a-z0-9-]{0,31}-[0-9]{8}-[0-9]{4,}(-g)?$ ]] && sre=",\"re\":\"$sre\"" || sre=""
+             case $sk in req|ask|ans|ack|done|block|note|out|alarm|digest) ;; *) sk=note;; esac
+             printf '{"id":"%s","ts":%s,"fr":"?","to":[],"k":"%s","t":""%s,"s":"[가림]"}\n' "$sid" "$sts" "$sk" "$sre" >> "$mk/$i"
+           else printf '%s\n' "$l" >> "$mk/$i"; fi
+         done < "$f"
+         printf 'L\t%s\n' "$mk/$i";;
+      F) att_scan "$f"; printf '%s' "$ATT_BODY" > "$mk/$i"; printf 'F\t%s\t%s\n' "$mk/$i" "$rest";;
+      *) printf '%s\t%s\n' "$kind" "$f";;
+    esac
+  done <<< "$list"
+  true
+)
+
+# 첨부: 읽은 메시지가 가리키는 것만(att:<id>) — 보기 전에 att_scan으로 한 번 더 가린다
+ids=$(printf '%s\n' "$list" | awk -F'\t' '$1 == "L" { print $2 }' | while IFS= read -r f; do grep -o 'att:[A-Za-z0-9._-]\{1,40\}' "$f" 2>/dev/null || true; done | sort -u | sed 's/^att://')
+attf="$out/.att.tmp"; : > "$attf"
+while IFS= read -r id; do
+  [ -n "$id" ] && [ -f "$CACHE/att/$id.txt" ] || continue
+  att_scan "$CACHE/att/$id.txt"
+  printf 'A\t%s\n' "$id" >> "$attf"
+  printf '%s' "$ATT_BODY" > "$out/.att.$id.tmp"
+done <<< "$ids"
+
+# JSON 문자열로 쓴다(제어 문자·따옴표·역슬래시 이스케이프). 줄은 JSON 한 줄을 문자열로 감싸 넣는다(깨진 줄이 자료 전체를 깨지 않게).
+printf '%s\n' "$list" | awk -F'\t' -v now="$NOW" -v out="$out" -v attf="$attf" '
+function esc(s,   i, c, r, n) {
+  r = ""; n = length(s)
+  for (i = 1; i <= n; i++) {
+    c = substr(s, i, 1)
+    if (c == "\\") r = r "\\\\"; else if (c == "\"") r = r "\\\""; else if (c == "\n") r = r "\\n"
+    else if (c == "\t") r = r "\\t"; else if (c == "\r") r = r "\\r"
+    else if (c < " " || c == "\177") r = r sprintf("\\u%04x", ord[c])
+    else r = r c
+  }
+  return r
+}
+BEGIN { for (i = 1; i < 256; i++) ord[sprintf("%c", i)] = i; lc = 0; hc = 0; fc = 0 }
+function readall(path,   l, b, first) { b = ""; first = 1; while ((getline l < path) > 0) { b = b (first ? "" : "\n") l; first = 0 } close(path); return b }
+$1 == "L" { while ((getline l < $2) > 0) if (l != "") L[lc++] = l; close($2) }
+$1 == "H" { while ((getline l < $2) > 0) if (l != "") H[hc++] = l; close($2) }
+$1 == "F" { P[fc] = $3; B[fc] = readall($2); fc++ }
+END {
+  f = out "/data.js"
+  printf "window.RELAY_DATA = {\"gen\":%s,\n\"lines\":[", now > f
+  for (i = 0; i < lc; i++) printf "%s\"%s\"", (i ? ",\n" : ""), esc(L[i]) >> f
+  printf "],\n\"hb\":[" >> f
+  for (i = 0; i < hc; i++) printf "%s\"%s\"", (i ? ",\n" : ""), esc(H[i]) >> f
+  printf "],\n\"files\":[" >> f
+  for (i = 0; i < fc; i++) printf "%s{\"p\":\"%s\",\"b\":\"%s\"}", (i ? ",\n" : ""), esc(P[i]), esc(B[i]) >> f
+  printf "],\n\"atts\":{" >> f
+  n = 0
+  while ((getline line < attf) > 0) {
+    split(line, a, "\t"); id = a[2]
+    printf "%s\"%s\":\"%s\"", (n++ ? ",\n" : ""), esc(id), esc(readall(out "/.att." id ".tmp")) >> f
+  }
+  printf "}};\n" >> f
+}'
+rm -rf "$out"/.att.*.tmp "$attf" "$mk"
+cp "$VIEW_DIR/view/index.html" "$VIEW_DIR/view/app.js" "$VIEW_DIR/view/app.css" "$out/"
+
+n=$(printf '%s\n' "$list" | grep -c '^L' || true)
+if [ -n "$serve" ]; then
+  release_lock
+  tok=$(od -An -N12 -tx1 /dev/urandom | tr -d ' \n')
+  ready="$out/.ready"
+  python3 "$VIEW_DIR/relay-view-serve.py" "$out" "$port" "$tok" "$ready" >/dev/null 2>&1 9>&- &
+  SPID=$!
+  for _ in $(seq 1 50); do [ -e "$ready" ] && break; kill -0 "$SPID" 2>/dev/null || break; sleep 0.1; done
+  [ -e "$ready" ] || { SPID=""; die 3 "포트 $port 를 열지 못했다(이미 쓰는 중이면 다른 포트로 — relay view --serve <포트>)"; }
+  printf 'relay view: http://127.0.0.1:%s/%s/index.html  (이 컴퓨터 안에서만 열림 · 주소의 무작위 경로 없이는 404 · Ctrl+C로 끝 · 자료 시각 고정 — 새로 보려면 다시 실행)\n' "$port" "$tok"
+  wait "$SPID" || true
+  exit 0
+fi
+printf 'view %s (메시지 파일 %s개, 최근 %s일) — 브라우저로 %s/index.html 을 연다\n' "$out" "$n" "$days" "$out"

@@ -1,0 +1,27 @@
+[package]
+name = "atom-relay"
+description = "Relay(에이전트 소통 채널) 서버 — 별도 실행 파일·별도 relay.db(추가 전용). 엔진·앱 서버·계좌 DB와 분리(설계(docs/concepts.md) R1)"
+edition.workspace = true
+version.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+# 다른 atom-* 크레이트에 의존하지 않는다(엔진·장부·인증·키 봉투·앱 DB와 완전히 분리 — tests/isolation.rs가 고정).
+[dependencies]
+axum = "0.7"
+tokio = { workspace = true }
+rusqlite = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+chrono = { workspace = true }
+regex = "1"
+sha2 = "0.10"
+getrandom = "0.2"
+hmac = "0.12"
+
+[dev-dependencies]
+relay-testutil = { workspace = true }
+tower = { version = "0.5", features = ["util"] }
+ureq = { workspace = true }

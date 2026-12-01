@@ -1,0 +1,27 @@
+# Relay kit 워크스페이스 — 이 파일만으로 단독 빌드된다(cargo build --release -p atom-relay).
+[workspace]
+resolver = "2"
+members = ["crates/*"]
+
+[workspace.package]
+edition = "2021"
+version = "0.1.0"
+publish = false
+
+[workspace.dependencies]
+relay-testutil = { path = "crates/relay-testutil" }
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["raw_value"] }
+rusqlite = { version = "0.32", features = ["bundled", "functions", "backup"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "net", "time", "signal", "fs"] }
+ureq = { version = "2", default-features = false, features = ["tls", "json"] }
+chrono = { version = "0.4", default-features = false, features = ["std", "serde"] }
+
+[workspace.lints.clippy]
+unwrap_used = "warn"
+expect_used = "warn"
+
+[profile.dev]
+opt-level = 1
+debug-assertions = true
+overflow-checks = true

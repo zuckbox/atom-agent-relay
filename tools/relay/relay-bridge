@@ -1,0 +1,177 @@
+#!/usr/bin/env bash
+# relay-bridge — git 모드(relay-live 브랜치) ↔ 서버 모드(relay.db) 다리(RELAY-BRIDGE, 사용자 결정 2026-12-01 "섞어 쓰기").
+#
+#   relay-bridge --db relay.db --repo <URL|경로> --accept-accts CD [--branch relay-live] [--work 폴더] [--bin atom-relay] [--every 60] [--retries 3]
+#
+# 한 회차 = 받기(강제 push·병합·지운 줄 감지 — relay-backup과 같은 추가 전용 점검) → ① git → 서버: `atom-relay restore --from 사본`
+# (새 `-g` 줄만 들어오고 서버 줄은 건너뜀 · 명부·권한·형식은 restore가 다시 검사, 멱등)
+# → ② 서버 → git: `atom-relay bridge export`(서버 줄 **전부**를 원래 id·줄 그대로 덧붙임 — 전체 복사, id로 한 번만. git이 전체 기록을 유지해 서버가 멈춰도 git으로 일할 수 있다)
+# → 추가 전용 자체 점검 → 커밋 → 강제 아닌 push(거절이면 받아서 처음부터, --retries번).
+# 고리 방지: ② 는 `-g` 줄을 보내지 않고, ① 은 서버 줄(`-g` 없음)을 새로 들이지 않는다(대상 DB에 같은 줄이 있으면 `same`).
+# ① 은 **다리 모드**: 받을 계정(--accept-accts, git 모드 계정)의 파일만 읽고(서버 모드 이름 사칭 차단 — 그 밖 계정 파일은 `rejected_acct` 경보),
+#   나쁜 줄·첨부·큰 파일은 전체를 멈추지 않고 **격리**(그 줄에 답한 사슬도 뺌, 나머지는 계속 들어옴), 기준점(.git/relay-bridge-restored) 뒤에
+#   바뀐 파일만 읽는다(파일 8MB·총 64MB 상한 — 컨테이너 메모리). ② 에서 사본에 같은 서버 id의 다른 줄이 먼저 있으면 그 id만 건너뛰고 `conflict` 경보.
+# 격리·사칭·위조 서버 줄·선점 id·연속 실패는 relay.db에 S-server `alarm` 줄로 써서 지휘 수신함에 닿게 한다(`atom-relay bridge alarm`).
+# 되돌릴 때(격리 줄을 다시 보려면): `.git/relay-bridge-restored`를 지우면 다음 회차가 전체를 다시 읽는다. 강제 push·병합으로 멈췄으면 사람이 확인한 뒤 `.git/relay-bridge-last`를 지운다.
+# ① 자체 실패(DB 오류 등)면 ②는 계속하고 종료 3·"bridge fail restore", 기준점은 그대로라 다음 회차에 다시.
+# 서명 키는 쓰지 않는다(서버 줄 서명은 relay-backup의 백업 브랜치 몫 — 여기는 relay-live에 서버 줄을 그대로 덧붙일 뿐).
+# 쓰기 키는 relay-repo 하나만 쓰는 배포 키(git 자격 증명 도우미·GIT_SSH_COMMAND). 이 스크립트는 주소의 자격 증명을 찍지 않는다.
+# --every 없으면 한 회차(종료 0 성공 · 3 실패), 있으면 그 간격으로 계속. relay.db 상태 표(backup_run)는 건드리지 않는다.
+set -uo pipefail
+export LC_ALL=C
+
+die() { printf 'relay-bridge: %s\n' "$2" >&2; exit "$1"; }
+safe_url() { printf '%s' "$1" | sed -E 's#//[^/@]*@#//#'; }
+
+DB="" REPO="" ACCTS="" BRANCH=relay-live WORK="" BIN="${RELAY_BIN:-atom-relay}" EVERY="" RETRIES=3
+while [ $# -gt 0 ]; do
+  case $1 in
+    --db|--repo|--branch|--work|--bin|--every|--retries|--accept-accts)
+      [ $# -ge 2 ] && [ -n "$2" ] || die 2 "$1에 값이 없다"
+      case $1 in --db) DB=$2;; --repo) REPO=$2;; --branch) BRANCH=$2;; --work) WORK=$2;; --bin) BIN=$2;; --every) EVERY=$2;; --retries) RETRIES=$2;; --accept-accts) ACCTS=$2;; esac
+      shift 2;;
+    -h|--help) sed -n '2,15p' "$0"; exit 0;;
+    *) die 2 "모르는 옵션(값은 찍지 않음)";;
+  esac
+done
+[ -n "$DB" ] && [ -f "$DB" ] || die 2 "--db <relay.db>가 없다"
+[ -n "$REPO" ] || die 2 "--repo <relay-live 저장소 URL|경로>"
+[[ $ACCTS =~ ^[A-Z]{1,10}$ ]] || die 2 "--accept-accts <git 모드 계정 글자들, 예 CD>(서버 모드 계정은 넣지 않는다)"
+[[ $BRANCH =~ ^[A-Za-z0-9._/-]{1,64}$ ]] && [[ $BRANCH != *..* ]] || die 2 "--branch 형식"
+[[ $RETRIES =~ ^[1-9][0-9]?$ ]] || die 2 "--retries는 1~99"
+if [ -n "$EVERY" ]; then [[ $EVERY =~ ^[1-9][0-9]{0,4}$ ]] && [ "$EVERY" -ge 10 ] || die 2 "--every는 10초 이상"; fi
+[ -n "$WORK" ] || WORK="$(dirname "$DB")/relay-bridge-work"
+case $WORK in *[[:space:]]*) die 2 "--work 경로에 공백";; esac
+DB_ABS=$(cd "$(dirname "$DB")" && pwd -P)/$(basename "$DB")
+mkdir -p "$WORK" 2>/dev/null || die 2 "--work를 만들 수 없다"
+WORK_ABS=$(cd "$WORK" && pwd -P)
+case $DB_ABS/ in "$WORK_ABS"/*) die 2 "relay.db가 --work 안에 있다(작업 사본 정리가 지운다)";; esac
+
+G() { git -C "$WORK" -c user.name=relay-bridge -c user.email=relay-bridge@invalid -c commit.gpgsign=false "$@"; }
+
+# 한 번 시도: 0 성공 · 1 push 거절(다시) · 2 실패(사유 FAIL)
+attempt() {
+  local new old="" badf=0 out lines atts upto after=0 range tam dels rfail="" rout
+  if ! G fetch -q --no-tags origin "+refs/heads/$BRANCH:refs/remotes/origin/$BRANCH" 2>/dev/null; then FAIL=fetch; return 2; fi
+  new=$(G rev-parse "refs/remotes/origin/$BRANCH" 2>/dev/null) || { FAIL=fetch; return 2; }
+  if [ -f "$WORK/.git/relay-bridge-last" ]; then
+    old=$(cat "$WORK/.git/relay-bridge-last")
+    if [ "$old" != "$new" ] && ! G merge-base --is-ancestor "$old" "$new" 2>/dev/null; then FAIL=rewritten; return 2; fi
+    range="$old..$new"
+  else
+    range=$new
+  fi
+  if [ "${old:-}" != "$new" ]; then
+    if [ -n "$(G rev-list --merges -n 1 "$range" -- 2>/dev/null)" ]; then FAIL=tampered; return 2; fi
+    if [ -n "$old" ]; then
+      tam=$(G diff --numstat --no-renames "$old" "$new" -- 2>/dev/null | awk '$2 != 0 || $1 == "-" { n++ } END { print n + 0 }') || tam=x
+    else
+      tam=$(G log --format= --numstat --no-renames "$range" -- 2>/dev/null | awk 'NF >= 3 && $2 != 0 && $2 != "-" { n++ } $1 == "-" { n++ } END { print n + 0 }') || tam=x
+    fi
+    if [ "$tam" != 0 ]; then FAIL=tampered; return 2; fi
+  fi
+  G checkout -q -f --detach "$new" 2>/dev/null && G clean -qfdx 2>/dev/null || { FAIL=checkout; return 2; }
+  # 새 커밋에 일반 파일이 아닌 것(심볼릭 링크 120000·서브모듈 160000)이 들어왔으면 경보(다리는 그 파일을 읽지도 쓰지도 않고 줄은 conflict로 센다)
+  if [ -n "$old" ]; then badf=$(G diff --raw --no-renames "$old" "$new" -- 2>/dev/null | awk '$2 ~ /^1(20000|60000)$/ { n++ } END { print n + 0 }')
+  else badf=$(G log --raw --format= --no-renames "$new" -- 2>/dev/null | awk '$2 ~ /^1(20000|60000)$/ { n++ } END { print n + 0 }'); fi
+  [ "${badf:-0}" != 0 ] && alarm bridge_badfile "$badf"
+  # ① git → 서버(다리 모드 — 멱등·격리). 기준점 뒤에 바뀐 파일만. 실패해도 ②는 계속한다.
+  local ronly=() rold="" rq=0 rr=0 rf=0
+  [ -f "$WORK/.git/relay-bridge-restored" ] && rold=$(cat "$WORK/.git/relay-bridge-restored")
+  if [ -n "$rold" ] && G cat-file -e "$rold^{commit}" 2>/dev/null && G merge-base --is-ancestor "$rold" "$new" 2>/dev/null; then
+    G diff --name-only --no-renames "$rold" "$new" -- msgs att hb 2>/dev/null | grep -E '^(msgs|att|hb)/' > "$WORK/.git/relay-bridge-only" || true
+    ronly=(--only-list "$WORK/.git/relay-bridge-only")
+  fi
+  if rout=$("$BIN" restore --db "$DB" --from "$WORK" --lenient --accept-accts "$ACCTS" --max-file 8388608 --max-total "${RELAY_BRIDGE_MAX_TOTAL:-67108864}" ${ronly[@]+"${ronly[@]}"} 2>"$WORK/.git/relay-bridge-rerr"); then
+    RESTORED=$(printf '%s' "$rout" | sed -n 's/^restored lines \([0-9][0-9]*\) .*/\1/p')
+    rq=$(printf '%s' "$rout" | sed -n 's/^bridge-restore quarantined \([0-9][0-9]*\) .*/\1/p'); rq=${rq:-0}
+    rr=$(printf '%s' "$rout" | sed -n 's/^bridge-restore quarantined [0-9]* rejected_acct \([0-9][0-9]*\) .*/\1/p'); rr=${rr:-0}
+    rf=$(printf '%s' "$rout" | sed -n 's/^bridge-restore .* forged_server \([0-9][0-9]*\)$/\1/p'); rf=${rf:-0}
+    printf '%s\n' "$new" > "$WORK/.git/relay-bridge-restored"
+    head -n 20 "$WORK/.git/relay-bridge-rerr" | cut -c1-200 >&2   # 격리 사유(위치·사유만, 값 없음)
+    [ "$rq" != 0 ] && alarm bridge_quarantine "$rq"
+    [ "$rr" != 0 ] && alarm bridge_rejected_acct "$rr"
+    [ "$rf" != 0 ] && alarm bridge_forged_server "$rf"
+  else
+    rfail=restore; RESTORED=0
+    printf 'relay-bridge: restore 실패 — %s\n' "$(head -n 1 "$WORK/.git/relay-bridge-rerr" | cut -c1-200)" >&2
+  fi
+  # ② 서버 → git
+  [ -f "$WORK/.git/relay-bridge-cursor" ] && after=$(cat "$WORK/.git/relay-bridge-cursor")
+  [[ $after =~ ^[0-9]+$ ]] || after=0
+  if ! out=$("$BIN" bridge export --db "$DB" --dir "$WORK" --after "$after" 2>&1); then
+    case $out in *"(conflict)"*) FAIL=conflict;; *) FAIL=export;; esac
+    return 2
+  fi
+  cf=$(printf '%s' "$out" | sed -n 's/.* conflicts \([0-9][0-9]*\)$/\1/p')
+  [ "${cf:-0}" != 0 ] && alarm bridge_conflict "$cf"
+  upto=$(printf '%s' "$out" | sed -n 's/^upto \([0-9][0-9]*\) lines .*/\1/p')
+  lines=$(printf '%s' "$out" | sed -n 's/^upto [0-9]* lines \([0-9][0-9]*\) .*/\1/p')
+  [ -n "$upto" ] || { FAIL=export; return 2; }
+  if [ -n "$(G status --porcelain)" ]; then
+    local d dirs=()
+    for d in msgs att; do [ -d "$WORK/$d" ] && dirs+=("$d"); done
+    G add -A -- "${dirs[@]}" 2>/dev/null || { FAIL=commit; return 2; }
+    # 추가 전용 자체 점검: 지운 줄이 있거나 msgs·att 밖이 바뀌었으면 멈춘다
+    dels=$(G diff --cached --numstat | awk '$2 != 0 || ($3 !~ /^msgs\// && $3 !~ /^att\//) { n++ } END { print n + 0 }')
+    if [ "$dels" != 0 ] || [ -n "$(G status --porcelain | grep -v '^A  \|^M  ' || true)" ]; then FAIL=append_only; return 2; fi
+    G commit -q -m "relay 다리 서버→git upto $upto ($lines줄)" || { FAIL=commit; return 2; }
+    if ! G push -q origin "HEAD:refs/heads/$BRANCH" 2>/dev/null; then FAIL=push; return 1; fi
+    new=$(G rev-parse HEAD)
+  fi
+  printf '%s\n' "$new" > "$WORK/.git/relay-bridge-last"
+  printf '%s\n' "$upto" > "$WORK/.git/relay-bridge-cursor"
+  UPTO=$upto LINES=$lines
+  if [ -n "$rfail" ]; then FAIL=$rfail; return 2; fi
+  return 0
+}
+
+# 사람에게 닿는 경보: relay.db에 S-server alarm 줄(코드·횟수만 — 값 없음). 실패해도 회차는 계속.
+# 같은 코드는 시간당 1통으로 묶는다(횟수는 누적해서 표시 — 경보 도배 방지). 상태 `.git/relay-bridge-alarm-<코드>` = `<마지막 발송 epoch> <쌓인 횟수>`.
+alarm() {
+  local f="$WORK/.git/relay-bridge-alarm-$1" last=0 acc=0 now
+  now=$(date +%s)
+  [ -f "$f" ] && read -r last acc < "$f"
+  [[ $last =~ ^[0-9]+$ ]] || last=0
+  [[ $acc =~ ^[0-9]+$ ]] || acc=0
+  acc=$((acc + $2))
+  if [ $((now - last)) -ge 3600 ]; then
+    if "$BIN" bridge alarm --db "$DB" --code "$1" --count "$acc" >/dev/null 2>&1; then printf '%s 0\n' "$now" > "$f"; return 0; fi
+    printf 'relay-bridge: 경보를 relay.db에 쓰지 못했다(%s)\n' "$1" >&2
+  fi
+  printf '%s %s\n' "$last" "$acc" > "$f"
+}
+
+# 연속 실패 수·마지막 사유를 사본 안 상태 파일에(성공하면 0) — 로그 없이도 `cat <work>/.git/relay-bridge-status`로 센다
+note_status() { # 0 | <사유>
+  local n=0
+  if [ "$1" != 0 ]; then n=$(sed -n 's/^fails \([0-9][0-9]*\) .*/\1/p' "$WORK/.git/relay-bridge-status" 2>/dev/null | head -1); n=$(( ${n:-0} + 1 )); fi
+  printf 'fails %s last %s at %s\n' "$n" "$1" "$(date -u +%FT%TZ)" > "$WORK/.git/relay-bridge-status" 2>/dev/null || true
+  if [ "$n" -ge 3 ]; then printf 'relay-bridge: 연속 실패 %s회(%s) — 사람이 확인해야 한다(docs/concepts.md "다리" 복구)\n' "$n" "$1" >&2; fi
+  # 1·3회째와 그 뒤 60회마다 지휘 수신함에(매 분 도배하지 않게)
+  if [ "$n" = 1 ] || [ "$n" = 3 ] || { [ "$n" -gt 3 ] && [ $((n % 60)) = 0 ]; }; then alarm "bridge_stuck_$1" "$n"; fi
+}
+
+round() {
+  local i=0 rc
+  if [ -d "$WORK/.git" ] && [ ! -f "$WORK/.git/relay-bridge-work" ]; then echo "bridge fail work"; return 3; fi
+  if [ ! -d "$WORK/.git" ]; then
+    if [ -e "$WORK" ] && [ -n "$(ls -A "$WORK" 2>/dev/null)" ]; then echo "bridge fail work"; return 3; fi
+    mkdir -p "$WORK" && git init -q "$WORK" && : > "$WORK/.git/relay-bridge-work" && G remote add origin "$REPO" || { echo "bridge fail init"; return 3; }
+  elif [ "$(G remote get-url origin)" != "$REPO" ]; then G remote set-url origin "$REPO"; fi
+  while :; do
+    FAIL="" RESTORED=0 rc=0; attempt || rc=$?
+    case $rc in
+      0) note_status 0; echo "bridge ok upto $UPTO to_git $LINES from_git $RESTORED"; return 0;;
+      1) i=$((i + 1)); if [ "$i" -ge "$RETRIES" ]; then break; fi; sleep $(( i + RANDOM % 2 ));;
+      *) break;;
+    esac
+  done
+  note_status "$FAIL"
+  echo "bridge fail $FAIL"
+  printf 'relay-bridge: 실패(%s) — 줄은 양쪽에 있고 다음 회차에 다시: %s\n' "$FAIL" "$(safe_url "$REPO")" >&2
+  return 3
+}
+
+if [ -z "$EVERY" ]; then round; exit $?; fi
+while :; do round || true; sleep "$EVERY"; done
