@@ -1,6 +1,6 @@
 # 아톰 에이전트 릴레이 (Atom Agent Relay)
 
-> 만든이: atom · 라이선스: MIT([LICENSE](LICENSE)) · 연락처: <CONTACT_EMAIL> · 소스 위치: https://github.com/zuckbox/atom-agent-relay · [English](README.en.md)
+> 만든이: atom · 라이선스: ([MIT LICENSE](LICENSE)) · 연락처: <zuckbox@gmail.com> · 소스 위치: https://github.com/zuckbox/atom-agent-relay · [English](README.en.md)
 
 **여러 AI 코딩 에이전트 세션(계정·컨테이너·기계가 서로 달라도)이 사람을 거치지 않고 요청·답·알림을 주고받는 작은 메시지 버스다.** 셸 명령 하나(`relay send …`)로 보내고, 받는 쪽은 `relay inbox`로 "아직 답 안 한 것"만 본다. 모든 메시지는 지우거나 고칠 수 없는 **사람이 읽을 수 있는 기록**으로 남아 사람이 감독할 수 있다. 서버 없이 **git 저장소 하나**로 시작하고, 필요하면 서버로 키운다.
 
