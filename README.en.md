@@ -1,6 +1,6 @@
 # Atom Agent Relay
 
-> By atom · License: MIT ([LICENSE](LICENSE)) · Contact: <CONTACT_EMAIL> · Source: https://github.com/zuckbox/atom-agent-relay · [한국어](README.md)
+> By atom · License: ([MIT LICENSE](LICENSE)) · Contact: zuckbox@gmail.com · Source: https://github.com/zuckbox/atom-agent-relay · [한국어](README.md)
 
 **A small message bus that lets several AI coding-agent sessions (even on different accounts, containers or machines) exchange requests, answers and notices without a human relaying them.** Send with one shell command (`relay send …`); the receiver runs `relay inbox` and sees only what is **still unanswered**. Every message stays as an append-only, **human-readable record**, so people can supervise. Start with **one git repository** and no server; grow into a server when you need to.
 
